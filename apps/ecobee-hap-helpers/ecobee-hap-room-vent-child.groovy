@@ -4,13 +4,19 @@
  *  Per-room vent control following the local Ecobee HAP Thermostat.
  *  While the HVAC is heating/cooling, opens the room's vent(s) proportionally
  *  toward (thermostat setpoint + per-room offset), closing to a minimum floor
- *  once the room is satisfied. Fully offline.
+ *  once the room is satisfied. While the HVAC is idle the vents hold position
+ *  (or, optionally, close to the floor). Fully offline.
  *
  *  Child of: Local Ecobee Helpers (RamSet)
  *
  *  Author: RamSet
- *  Version: 1.2.2 (2026-11-05)
+ *  Version: 1.3.0 (2026-12-03)
  *  Version history:
+ *    1.3.0 - Vents hold position while the HVAC is idle (new setting, default on). Before, every vent closed to the
+ *            floor at the end of each heat/cool cycle and opened again at the next one: measured on the C7, two
+ *            full motor runs per vent per cycle, about 90 a day in cold weather. With the blower off the position
+ *            makes no difference, so those moves only cost battery and noise. "Close to the floor" restores the
+ *            old behaviour.
  *    1.2.2 - Removed the transition setting. Tested live: Keen vents move at a fixed ~1 s speed whatever transition time
  *            the Zigbee Move to Level command carries (built-in driver and a test driver with a real transition field
  *            both sounded the same as an instant move), so the setting could not do anything.
@@ -70,6 +76,10 @@ def mainPage() {
             input "heatOffset", "decimal", title: "Heating setpoint offset (added to thermostat heat setpoint)", defaultValue: 0.0, required: true
             input "coolOffset", "decimal", title: "Cooling setpoint offset (added to thermostat cool setpoint)", defaultValue: 0.0, required: true
             input "band",       "decimal", title: "Proportional band — degrees from target at which the vent is fully open", defaultValue: 2.0, required: true
+            input "idleAction", "enum", title: "While the HVAC is idle",
+                options: ["hold": "Hold the vents where they are (fewer moves: longer vent battery life, less noise)",
+                          "floor": "Close the vents to the minimum floor"],
+                defaultValue: "hold", required: true
             input "alwaysAdjust", "bool",  title: "Always adjust (modulate on room temp even when the thermostat is idle)", defaultValue: false
             input "reEvalMinutes", "number", title: "Re-evaluation interval (minutes) — periodic safety re-check even when sensors are quiet", defaultValue: 5, range: "1..120", required: true
         }
@@ -119,6 +129,9 @@ def periodicEval() {
 
 def evtHandler(evt) { evaluateVent() }
 
+// settings.idleAction is null on installs from before 1.3.0 until the page is saved; hold is the default
+private boolean holdWhileIdle() { (settings.idleAction ?: "hold") == "hold" }
+
 // reported to the parent for the system-wide airflow warning
 Map ventReport() {
     [name: app.label, floor: (floor ?: 0) as Integer,
@@ -162,7 +175,7 @@ private Map ventPlan() {
         level = scale((room as double) - (target as double), b, flr)   // room above target → open
         action = "cooling"
     } else {
-        level = flr                                         // idle/off → close to floor
+        level = flr                                         // idle/off → close to floor, unless holding
         action = "idle"
     }
     int pct = Math.max(0, Math.min(100, (int) Math.round(level)))
@@ -180,6 +193,7 @@ private Map ventPlan() {
     }
     return [ok: true, thermostat: t, room: room, opState: opState, mode: mode, action: action,
             conditioning: (action != "idle"), byThermostat: (heating || cooling),
+            hold: (action == "idle" && holdWhileIdle()),
             target: target, level: level, pct: pct, floor: flr, band: b,
             lo: lo, hi: hi, roomColor: tempColor(room, lo, hi)]
 }
@@ -188,6 +202,7 @@ def evaluateVent() {
     Map p = ventPlan()
     state.lastEvalMs = now()
     if (!p.ok) { if (p.thermostat) log.warn "Room Vent '${app.label}': ${p.why}"; return }
+    if (p.hold) return       // no airflow while idle: leave the vents where the last heat/cool call put them
     applyLevel(p.level as double, p.conditioning as boolean)
 }
 
@@ -202,7 +217,9 @@ private String currentStatus() {
                    : p.action + (p.byThermostat ? "" : " — always adjust, thermostat ${p.opState ?: 'idle'}")
         rows << row("HVAC", pill(lbl, actionColor(p.action)) + " <small>mode ${p.mode}</small>")
         rows << row("Room temperature", pill("${fmt1(p.room)}°", p.roomColor) + " <small>${bandText(p)}</small>")
-        rows << row("Vent target", pill("${p.pct}%", p.conditioning ? "green" : "grey") + " <small>floor ${p.floor as int}%</small>")
+        rows << row("Vent target", p.hold
+            ? pill("holding", "grey") + " <small>idle: vents stay put until the next heat/cool call · floor ${p.floor as int}%</small>"
+            : pill("${p.pct}%", p.conditioning ? "green" : "grey") + " <small>floor ${p.floor as int}%</small>")
     }
     ventLevels?.each { v ->
         def lv = v.currentValue('level')
@@ -227,7 +244,7 @@ Map statusSummary() {
     Map p = ventPlan()
     String html = p.ok
         ? pill(p.action, actionColor(p.action)) + " " + pill("${fmt1(p.room)}°", p.roomColor) +
-          " <small>" + (p.target != null ? "target ${fmt1(p.target)}° · " : "") + "vents ${p.pct}%</small>"
+          " <small>" + (p.target != null ? "target ${fmt1(p.target)}° · " : "") + (p.hold ? "vents holding" : "vents ${p.pct}%") + "</small>"
         : pill(p.why, "red")
     return [kind: "Room Vent", html: html]
 }
